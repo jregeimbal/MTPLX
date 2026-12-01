@@ -46,6 +46,7 @@ FAKE_CHILD = textwrap.dedent(
                     {"id": model, "capability": "chat", "context_length": 4096}]})
             else:
                 self._json({"path": self.path,
+                            "host": self.headers.get("Host"),
                             "auth": self.headers.get("Authorization"),
                             "x_api_key": self.headers.get("x-api-key")})
         def do_POST(self):
@@ -505,6 +506,157 @@ def test_client_credentials_are_not_forwarded_to_the_child(supervisor):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def cors_router(supervisor):
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        jit_router.make_handler(
+            supervisor, api_key=None, cors_origins=("http://app.example:3000",)
+        ),
+    )
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+def _raw(port, method, path, payload=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    body = json.dumps(payload).encode() if payload is not None else None
+    conn.request(method, path, body=body, headers=headers or {})
+    response = conn.getresponse()
+    data = response.read()
+    conn.close()
+    return response, data
+
+
+def test_child_sees_the_host_the_client_used(router, supervisor):
+    # The model server's same-origin check compares Origin with Host, so a
+    # page served through the router must not look like it came from the
+    # child's private port.
+    _json(router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"})
+    own = {"Origin": f"http://127.0.0.1:{router}"}
+    status, body = _json(router, "GET", "/v1/other", headers=own)
+    assert status == 200 and body["host"] == f"127.0.0.1:{router}"
+
+
+def test_same_origin_page_can_load_a_model(router, supervisor):
+    own = {"Origin": f"http://127.0.0.1:{router}"}
+    status, body = _json(
+        router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"}, own
+    )
+    assert status == 200 and body["served_by"] == "/m/alpha"
+
+
+def test_cross_origin_page_is_refused_before_any_model_loads(router, supervisor):
+    evil = {"Origin": "http://evil.example"}
+    status, body = _json(
+        router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"}, evil
+    )
+    assert status == 403 and body["error"]["code"] == "origin_error"
+    assert supervisor.spawned == []
+    # Nor may it swap away a model that is already loaded.
+    _json(router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"})
+    status, _ = _json(router, "POST", "/v1/chat/completions", {"model": "Org/Beta"}, evil)
+    assert status == 403
+    assert supervisor.current.model_id == "Org/Alpha" and len(supervisor.spawned) == 1
+    assert _request(router, "GET", "/v1/models", headers=evil)[0] == 403
+
+
+def test_allowlisted_origin_gets_cors_headers_on_router_answers(cors_router, supervisor):
+    app = {"Origin": "http://app.example:3000"}
+    response, data = _raw(cors_router, "GET", "/v1/models", headers=app)
+    assert response.status == 200
+    assert response.getheader("Access-Control-Allow-Origin") == "http://app.example:3000"
+    assert response.getheader("Access-Control-Allow-Credentials") == "true"
+    # Errors the router writes are readable by the page too.
+    response, _ = _raw(cors_router, "GET", "/metrics", headers=app)
+    assert response.status == 503
+    assert response.getheader("Access-Control-Allow-Origin") == "http://app.example:3000"
+    # Same-origin-only roots stay closed even to an allowlisted origin.
+    _json(cors_router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"})
+    assert _request(cors_router, "GET", "/admin/sessions", headers=app)[0] == 403
+    assert _request(cors_router, "GET", "/admin/sessions")[0] == 200
+
+
+def test_preflight_is_answered_without_a_loaded_model(cors_router, supervisor):
+    response, data = _raw(
+        cors_router,
+        "OPTIONS",
+        "/v1/chat/completions",
+        headers={
+            "Origin": "http://app.example:3000",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type, authorization",
+            "Access-Control-Request-Private-Network": "true",
+        },
+    )
+    assert response.status == 200 and data == b""
+    assert response.getheader("Access-Control-Allow-Origin") == "http://app.example:3000"
+    assert response.getheader("Access-Control-Allow-Methods") == "POST"
+    assert response.getheader("Access-Control-Allow-Headers") == "content-type, authorization"
+    assert response.getheader("Access-Control-Allow-Private-Network") == "true"
+    assert supervisor.spawned == []
+    refused, _ = _raw(
+        cors_router,
+        "OPTIONS",
+        "/v1/chat/completions",
+        headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"},
+    )
+    assert refused.status == 403
+
+
+def test_preflight_precedes_the_api_key_check(supervisor):
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        jit_router.make_handler(
+            supervisor, api_key="s3cret", cors_origins=("http://app.example:3000",)
+        ),
+    )
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        preflight = {
+            "Origin": "http://app.example:3000",
+            "Access-Control-Request-Method": "POST",
+        }
+        assert _request(port, "OPTIONS", "/v1/chat/completions", headers=preflight)[0] == 200
+        response, _ = _raw(
+            port, "GET", "/v1/models", headers={"Origin": "http://app.example:3000"}
+        )
+        # The 401 names the origin, so the page can read it and ask for a key.
+        assert response.status == 401
+        assert response.getheader("Access-Control-Allow-Origin") == "http://app.example:3000"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_streaming_load_from_allowlisted_origin_carries_cors_headers(cors_router, supervisor):
+    response, data = _raw(
+        cors_router,
+        "POST",
+        "/v1/chat/completions",
+        {"model": "Org/Alpha", "stream": True},
+        {"Origin": "http://app.example:3000"},
+    )
+    assert response.status == 200
+    assert response.getheader("Content-Type") == "text/event-stream"
+    assert response.getheader("Access-Control-Allow-Origin") == "http://app.example:3000"
+    assert b"[DONE]" in data
+
+
+def test_bad_cors_origins_env_stops_the_router(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("MTPLX_CORS_ORIGINS", "not-an-origin")
+    args = SimpleNamespace(host="127.0.0.1", port=0)
+    assert jit_router.run_jit_router(args, []) == 2
+    assert "MTPLX_CORS_ORIGINS" in capsys.readouterr().err
 
 
 def test_child_env_drops_the_router_api_key(monkeypatch):

@@ -2359,7 +2359,7 @@ def _startup_chat_url(args: argparse.Namespace) -> str:
     return _startup_server_url(args) + "/"
 
 
-_BROWSER_AUTH_PATH = "/mtplx/browser-auth"
+from mtplx.server.origin_policy import BROWSER_AUTH_PATH as _BROWSER_AUTH_PATH  # noqa: E402
 _BROWSER_AUTH_TICKET_PATH = "/mtplx/browser-auth/ticket"
 _BROWSER_AUTH_QUERY_PARAM = "mtplx_api_key"
 _BROWSER_AUTH_TICKET_QUERY_PARAM = "ticket"
@@ -5727,100 +5727,17 @@ def _request_is_dashboard_bundle(method: str, path: str) -> bool:
     return method in {"GET", "HEAD"} and (path == "/dashboard" or path.startswith("/dashboard/"))
 
 
-# Cross-origin browser pages never reach these, not even from an origin the
-# operator allowlisted with --cors-origin: they change or expose server
-# state that only the operator's own pages (and non-browser clients) own.
-_SAME_ORIGIN_ONLY_ROOTS = ("/admin", _BROWSER_AUTH_PATH)
-
-
-def _path_is_same_origin_only(path: str) -> bool:
-    return any(path == root or path.startswith(root + "/") for root in _SAME_ORIGIN_ONLY_ROOTS)
-
-
-_ORIGIN_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*$")
-
-
-def _origin_default_port(scheme: str) -> int:
-    """80 and 443 for the web schemes; 0 (no port) for app schemes such as tauri://."""
-
-    if scheme == "https":
-        return 443
-    if scheme == "http":
-        return 80
-    return 0
-
-
-def _normalize_origin(value: str) -> tuple[str, str, int]:
-    """Return (scheme, host, port) for an origin string, or raise ValueError.
-
-    Any RFC 3986 scheme is an origin scheme (RFC 6454): desktop web views
-    present ``tauri://localhost``, ``app://obsidian.md`` or
-    ``capacitor://localhost``, and an operator must be able to allowlist
-    them. A wildcard, a bare host, a path, a query, or credentials are
-    still refused.
-    """
-
-    text = str(value or "").strip().rstrip("/")
-    parts = urllib.parse.urlsplit(text)
-    scheme = (parts.scheme or "").lower()
-    if not _ORIGIN_SCHEME_RE.match(scheme) or not parts.hostname:
-        raise ValueError(f"not an origin (expected scheme://host[:port]): {value!r}")
-    if parts.path or parts.query or parts.fragment or parts.username or parts.password:
-        raise ValueError(f"an origin has no path, query, or credentials: {value!r}")
-    port = parts.port if parts.port is not None else _origin_default_port(scheme)
-    return scheme, parts.hostname.lower(), int(port)
-
-
-def _parse_cors_origins(values: Iterable[str] | None, env_value: str | None = None) -> tuple[str, ...]:
-    """Merge --cors-origin flags and MTPLX_CORS_ORIGINS into normalized origins."""
-
-    raw: list[str] = [str(v) for v in (values or [])]
-    for item in str(env_value or "").split(","):
-        if item.strip():
-            raw.append(item)
-    normalized: list[str] = []
-    for item in raw:
-        for piece in str(item).split(","):
-            piece = piece.strip()
-            if not piece:
-                continue
-            scheme, host, port = _normalize_origin(piece)
-            default_port = _origin_default_port(scheme)
-            hostname = f"[{host}]" if ":" in host else host
-            origin = f"{scheme}://{hostname}" + ("" if port == default_port else f":{port}")
-            if origin not in normalized:
-                normalized.append(origin)
-    return tuple(normalized)
-
-
-def _request_origin_is_own(origin: str, *, scheme: str, host_header: str | None) -> bool:
-    """True when ``Origin`` names the very origin the client used to reach us.
-
-    The comparison is against the request's own Host and scheme rather
-    than a fixed list, so localhost, 127.0.0.1, [::1], a LAN bind, and a
-    TLS proxy that preserves Host all count as same-origin.
-    """
-
-    if not host_header:
-        return False
-    try:
-        return _normalize_origin(origin) == _normalize_origin(f"{scheme}://{host_header.strip()}")
-    except ValueError:
-        return False
-
-
-def _origin_is_allowlisted(origin: str, allowlist: Iterable[str]) -> bool:
-    try:
-        wanted = _normalize_origin(origin)
-    except ValueError:
-        return False
-    for allowed in allowlist:
-        try:
-            if _normalize_origin(allowed) == wanted:
-                return True
-        except ValueError:
-            continue
-    return False
+# The origin rules live in a stdlib module so the ``--jit`` router, which
+# must not import this one, enforces exactly the same policy.
+from mtplx.server.origin_policy import (  # noqa: E402
+    SAME_ORIGIN_ONLY_ROOTS as _SAME_ORIGIN_ONLY_ROOTS,
+    normalize_origin as _normalize_origin,
+    origin_default_port as _origin_default_port,
+    origin_is_allowlisted as _origin_is_allowlisted,
+    parse_cors_origins as _parse_cors_origins,
+    path_is_same_origin_only as _path_is_same_origin_only,
+    request_origin_is_own as _request_origin_is_own,
+)
 
 
 def _rate_limit_key(request: Request) -> str:
