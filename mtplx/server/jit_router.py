@@ -32,6 +32,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from mtplx.server.origin_policy import (
+    origin_is_allowlisted,
+    parse_cors_origins,
+    path_is_same_origin_only,
+    request_origin_is_own,
+)
+
 # Bodies that carry a ``model`` the router must route on.
 MODEL_ROUTED_PATHS = frozenset(
     {
@@ -620,11 +627,20 @@ def _error_body(status: int, code: str, message: str) -> bytes:
 
 
 def make_handler(
-    supervisor: ModelSupervisor, *, api_key: str | None
+    supervisor: ModelSupervisor,
+    *,
+    api_key: str | None,
+    cors_origins: Iterable[str] = (),
 ) -> type[BaseHTTPRequestHandler]:
+    allowlist = tuple(cors_origins)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "mtplx-jit"
+        # An allowlisted cross-origin ``Origin`` for this request, which the
+        # router's own responses must name. Proxied responses carry the
+        # model server's headers instead.
+        _cors_origin: str | None = None
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -641,9 +657,16 @@ def make_handler(
                 supplied.encode("utf-8"), api_key.encode("utf-8")
             )
 
+        def _send_cors_headers(self) -> None:
+            if self._cors_origin is not None:
+                self.send_header("Access-Control-Allow-Origin", self._cors_origin)
+                self.send_header("Access-Control-Allow-Credentials", "true")
+                self.send_header("Vary", "Origin")
+
         def _send_json(self, status: int, payload: Any) -> None:
             body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_response(status)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -664,11 +687,64 @@ def make_handler(
         def do_DELETE(self) -> None:  # noqa: N802
             self._dispatch(b"")
 
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._dispatch(b"")
+
         def do_POST(self) -> None:  # noqa: N802
             self._dispatch(self._read_body())
 
+        def _origin_allowed(self, path: str) -> bool:
+            """Apply the model server's browser origin policy here.
+
+            It has to run before a request can pick a model: refusing a
+            cross-origin page only once the model server answers would
+            still let any web page force a 20-70 GB swap.
+            """
+
+            self._cors_origin = None
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            # The router listens on plain HTTP, like the server it fronts.
+            same_origin = request_origin_is_own(
+                origin, scheme="http", host_header=self.headers.get("Host")
+            )
+            allowlisted = not same_origin and origin_is_allowlisted(origin, allowlist)
+            if not (same_origin or (allowlisted and not path_is_same_origin_only(path))):
+                self._send_json(
+                    403, _error_body(403, "origin_error", "cross-origin request refused")
+                )
+                return False
+            if allowlisted:
+                self._cors_origin = origin
+            if self.command == "OPTIONS" and "Access-Control-Request-Method" in self.headers:
+                # Answered here so a page can preflight before any model is
+                # loaded; preflights carry no credentials, so this precedes
+                # the key check.
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Credentials", "true")
+                self.send_header(
+                    "Access-Control-Allow-Methods",
+                    self.headers.get("Access-Control-Request-Method", "GET"),
+                )
+                self.send_header("Access-Control-Max-Age", "600")
+                self.send_header("Vary", "Origin")
+                requested = self.headers.get("Access-Control-Request-Headers")
+                if requested:
+                    self.send_header("Access-Control-Allow-Headers", requested)
+                private = self.headers.get("Access-Control-Request-Private-Network", "")
+                if private.lower() == "true":
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+            return True
+
         def _dispatch(self, body: bytes) -> None:
             path = self.path.split("?", 1)[0]
+            if not self._origin_allowed(path):
+                return
             # /health stays open like the server's own, so supervisors and
             # `mtplx` can probe the daemon without a key.
             if path != "/health" and not self._authorized():
@@ -785,6 +861,7 @@ def make_handler(
                 self.close_connection = True
                 try:
                     self.send_response(200)
+                    self._send_cors_headers()
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
@@ -843,7 +920,9 @@ def make_handler(
                 k: v
                 for k, v in self.headers.items()
                 if k.lower() not in _HOP_BY_HOP
-                and k.lower() not in ("host", "authorization", "x-api-key")
+                # Host is kept: the model server compares it with Origin to
+                # tell a same-origin page from a cross-origin one.
+                and k.lower() not in ("authorization", "x-api-key")
             }
             if body:
                 headers["Content-Length"] = str(len(body))
@@ -914,6 +993,15 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
 
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
+    try:
+        # The model servers read the same variable from the environment
+        # they inherit, so the router and they allow the same origins.
+        cors_origins = parse_cors_origins(
+            getattr(args, "cors_origins", None), os.environ.get("MTPLX_CORS_ORIGINS")
+        )
+    except ValueError as exc:
+        print(f"error: MTPLX_CORS_ORIGINS: {exc}", file=sys.stderr, flush=True)
+        return 2
     # cmd_serve_public already resolved the key (flag, file, env) onto args.
     api_key = getattr(args, "api_key", None) or None
     allow = [m for m in str(getattr(args, "jit_models", "") or "").split(",") if m.strip()]
@@ -932,7 +1020,10 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
         default_ref=default_ref,
         idle_unload_s=float(getattr(args, "jit_idle_unload", 300.0) or 0),
     )
-    server = ThreadingHTTPServer((host, port), make_handler(supervisor, api_key=api_key))
+    server = ThreadingHTTPServer(
+        (host, port),
+        make_handler(supervisor, api_key=api_key, cors_origins=cors_origins),
+    )
     server.daemon_threads = True
 
     def stop(*_: Any) -> None:

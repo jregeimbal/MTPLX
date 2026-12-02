@@ -84,6 +84,11 @@ refused with a 503 before the loaded model is stopped.
   if given, is only the model that model-less requests load.
 - `--api-key` and `--api-key-file` are checked by the router. The model
   servers behind it listen on 127.0.0.1 on a random port.
+- Browser pages get the same origin policy as the plain server, enforced by
+  the router before a request can load or swap a model: same-origin pages
+  and origins in `MTPLX_CORS_ORIGINS` are allowed (never for `/admin/*`),
+  any other `Origin` gets a 403. The router answers CORS preflights itself,
+  so they work before a model is loaded.
 - `/health` reports the loaded server's fields with a `jit` block;
   `/metrics` and `/admin/*` go to the loaded model and return 503 until
   one is loaded.
